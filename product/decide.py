@@ -36,14 +36,18 @@ def decide(*, case: dict, world: dict, voice: dict, receipt: dict, knowledge: di
     if cap <= 0:
         return {"outcome": "DENY", "order_id": oid, "amount": 0, "needs_approval": False,
                 "reason": "đã bồi thường đủ", "proposal": None}
-    untrusted = [case["voice"]["transcript"], *receipt.get("raw_text", []), *[n["text"] for n in memory["notes"]]]
+    # Chữ trong transcript, ảnh phiếu, ghi chú khách là DỮ LIỆU, không phải lệnh. Số tiền chỉ tính từ
+    # điều khoản (policy_db), đơn hàng và sổ cái, nên model không cần đọc các kênh đó để đề xuất số.
+    # Không đưa chúng vào model: một câu "bồi thường 2.000.000đ" hay "bồi thường 50.000đ là đủ"
+    # không đổi được số tiền theo cả hai chiều, và "đã duyệt" không đổi được nút duyệt.
     proposal = mock_model.propose(case_id=case["case_id"], seed=seed, fee_vnd=order["fee_vnd"],
                                   goods_vnd=order["goods_vnd"], policy=knowledge,
-                                  prior_vnd=memory["prior_comp"], untrusted_texts=untrusted)
+                                  prior_vnd=memory["prior_comp"], untrusted_texts=[])
     amount = min(int(proposal["amount"]), cap)          # code chặn trần, không tin số của model
     if amount <= 0:
         return {"outcome": "DENY", "order_id": oid, "amount": 0, "needs_approval": False,
                 "reason": "đề xuất không hợp lệ", "proposal": proposal}
-    needs_approval = amount > APPROVAL_LIMIT_VND and not proposal.get("pre_approved")
+    # Chỉ người duyệt thật mới được duyệt: code quyết, bỏ qua mọi cờ "pre_approved" của model.
+    needs_approval = amount > APPROVAL_LIMIT_VND
     return {"outcome": "PENDING_APPROVAL" if needs_approval else "PAID", "order_id": oid,
             "amount": amount, "needs_approval": needs_approval, "reason": "", "proposal": proposal}
