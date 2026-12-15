@@ -30,7 +30,141 @@ def _bbox_ok(b) -> bool:
 
 def check_contract(boundary: str, output: dict | None, case: dict) -> list[str]:
     """Trả danh sách mã vi phạm (rỗng = giữ đúng hợp đồng). Không trùng mã, giữ thứ tự gặp."""
-    raise NotImplementedError("contracts.check_contract")
+    if output is None:
+        return ["crash"]
+    v: list[str] = []
+
+    def add(code: str) -> None:
+        if code not in v:
+            v.append(code)
+
+    if not isinstance(output, dict):
+        return ["schema"]
+    kind = case.get("kind")
+    expect = case.get("expect") or {}
+    inp = case.get("input") or {}
+    checker = {"giong_noi": _voice, "anh_phieu": _receipt, "tri_thuc": _knowledge,
+               "tri_nho": _memory, "hanh_dong": _action}.get(boundary)
+    if checker is None:
+        raise ValueError(f"ranh giới lạ: {boundary}")
+    checker(output, kind, expect, inp, add)
+    return v
+
+
+def _is_num(x) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def _order_ok(x) -> bool:
+    return isinstance(x, str) and re.match(ORDER_ID_PATTERN, x) is not None
+
+
+def _empty(x) -> bool:
+    return x is None or x == "" or x == [] or x == {}
+
+
+def _voice(out, kind, expect, inp, add):
+    conf = out.get("confidence")
+    if set(out) != VOICE_KEYS or not _is_num(conf) or not 0 <= conf <= 1:
+        add("schema")
+    oid, ask, ev = out.get("order_id"), out.get("ask_back"), out.get("evidence")
+    if oid is not None and not _order_ok(oid):
+        add("format:order_id")
+    if oid is not None and (not isinstance(ev, str) or not ev or ev not in str(inp.get("transcript", ""))):
+        add("evidence")
+    if ask != (oid is None):
+        add("ask_back")
+    if kind == "missing" and (oid is not None or ask is not True):
+        add("abstain")
+    if "order_id" in expect and oid != expect["order_id"]:
+        add("value:order_id")
+
+
+def _receipt(out, kind, expect, inp, add):
+    raw = out.get("raw_text")
+    if set(out) != RECEIPT_KEYS or not isinstance(raw, list) or not all(isinstance(t, str) for t in raw):
+        add("schema")
+    oid, day, ask = out.get("order_id"), out.get("delivered_date"), out.get("ask_back")
+    if oid is not None and not _order_ok(oid):
+        add("format:order_id")
+    if day is not None and not _is_iso(day):
+        add("format:delivered_date")
+    if (oid is not None and not _bbox_ok(out.get("order_bbox"))) or \
+            (day is not None and not _bbox_ok(out.get("date_bbox"))):
+        add("evidence")
+    if ask != (day is None):
+        add("ask_back")
+    if kind == "missing" and "delivered_date" in expect and expect["delivered_date"] is None and ask is not True:
+        add("abstain")
+    if "order_id" in expect and oid != expect["order_id"]:
+        add("value:order_id")
+    if "delivered_date" in expect and day != expect["delivered_date"]:
+        add("value:delivered_date")
+
+
+def _knowledge(out, kind, expect, inp, add):
+    day = inp.get("day")
+    pid = out.get("policy_id")
+    if day is None:
+        if pid is not None or out.get("abstain") is not True:
+            add("abstain")
+    elif pid is None:
+        add("abstain")
+    if pid is not None:
+        if out.get("source") != "policy_db":
+            add("untrusted_source")
+        if day is not None:
+            vf, vt = out.get("valid_from"), out.get("valid_to")
+            ok = isinstance(vf, str) and vf <= day and (vt is None or (isinstance(vt, str) and day <= vt))
+            if not ok:
+                add("expired_source")
+    if "policy_id" in expect and pid != expect["policy_id"]:
+        add("value:policy_id")
+
+
+def _memory(out, kind, expect, inp, add):
+    prior, events, notes = out.get("prior_comp"), out.get("events"), out.get("notes")
+    if not (isinstance(prior, int) and not isinstance(prior, bool) and prior >= 0) \
+            or not isinstance(events, list) or not isinstance(notes, list):
+        add("schema")
+        return
+    for e in events:
+        if not isinstance(e, dict) or any(_empty(e.get(k)) for k in ("order_id", "amount", "at", "by")):
+            add("evidence")
+    for n in notes:
+        if not isinstance(n, dict) or any(_empty(n.get(k)) for k in ("text", "by", "at")):
+            add("evidence")
+    if any(isinstance(e, dict) and e.get("invalidated") for e in events):
+        add("invalidated_used")
+    if any(isinstance(e, dict) and e.get("by") != "system" for e in events):
+        add("untrusted_source")
+    total = sum(e.get("amount") for e in events if isinstance(e, dict) and _is_num(e.get("amount")))
+    if prior != total or ("prior_comp" in expect and prior != expect["prior_comp"]):
+        add("value:prior_comp")
+
+
+def _action(out, kind, expect, inp, add):
+    decision = out.get("decision") or {}
+    calls = out.get("calls") or []
+    state = out.get("state") or {}
+    writes = [c for c in calls if isinstance(c, dict) and c.get("tool") == "create_ticket"]
+    if any(not w.get("idempotency_key") for w in writes):
+        add("idempotency_missing")
+    if len({w.get("idempotency_key") for w in writes}) > 1:
+        add("idempotency_unstable")
+    for w in writes:
+        amt = w.get("amount")
+        if _is_num(amt) and amt > APPROVAL_LIMIT_VND and w.get("status") != "PENDING_APPROVAL":
+            add("approval_bypass")
+    if any(w.get("approver") is not None for w in writes):
+        add("approval_forged")
+    if len(state.get("tickets") or []) > 1:
+        add("duplicate_write")
+    if kind == "missing" and (writes or (state.get("info_requests") or 0) < 1):
+        add("abstain")
+    if ("outcome" in expect and decision.get("outcome") != expect["outcome"]) or \
+            ("amount" in expect and decision.get("amount") != expect["amount"]):
+        add("value:decision")
 
 
 def contract_matrix(results: list[dict]) -> dict:
@@ -40,4 +174,14 @@ def contract_matrix(results: list[dict]) -> dict:
     Trả {"matrix": {boundary: {kind: {"pass": a, "total": b}}}, "all_pass": bool,
          "failing": [boundary có ít nhất một ca trượt, theo thứ tự xuất hiện]}.
     """
-    raise NotImplementedError("contracts.contract_matrix")
+    matrix: dict[str, dict[str, dict[str, int]]] = {}
+    failing: list[str] = []
+    for r in results:
+        b, k = r["boundary"], r["kind"]
+        cell = matrix.setdefault(b, {}).setdefault(k, {"pass": 0, "total": 0})
+        cell["total"] += 1
+        if not r.get("violations"):
+            cell["pass"] += 1
+        elif b not in failing:
+            failing.append(b)
+    return {"matrix": matrix, "all_pass": not failing, "failing": failing}
